@@ -1,0 +1,13 @@
+{
+  "name": "maintenance",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:unit": "playwright test --project=unit",
+    "validate:renovate": "npx --yes --package renovate -- renovate-config-validator --strict --no-global default.json"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^24.0.0"
+  }
+}

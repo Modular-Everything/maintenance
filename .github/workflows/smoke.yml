@@ -1,0 +1,166 @@
+name: Smoke test the preview
+
+# Called from a client repo on `pull_request`. The caller grants `contents: read`,
+# `checks: read` and `pull-requests: write`.
+on:
+  workflow_call:
+    inputs:
+      preview-provider:
+        description: "`vercel` or `cloudflare-workers`"
+        type: string
+        required: true
+      sitemap:
+        description: Sitemap path or URL, fetched from the preview
+        type: string
+        default: ""
+      routes:
+        description: Paths to visit, one per line, on top of the sitemap's
+        type: string
+        default: ""
+      extra-specs:
+        description: Folder in the client repo holding extra `*.spec.ts` files
+        type: string
+        default: ""
+      cloudflare-workers-subdomain:
+        description: The account's workers.dev subdomain, for `cloudflare-workers`
+        type: string
+        default: ""
+    secrets:
+      VERCEL_TOKEN:
+        required: false
+      VERCEL_PROJECT_ID:
+        required: false
+      VERCEL_ORG_ID:
+        required: false
+      VERCEL_AUTOMATION_BYPASS_SECRET:
+        required: false
+
+jobs:
+  wait-for-preview:
+    runs-on: ubuntu-latest
+    outputs:
+      preview-url: ${{ steps.vercel.outputs.url || steps.cloudflare.outputs.url }}
+    steps:
+      - name: Wait for the Vercel preview
+        id: vercel
+        if: inputs.preview-provider == 'vercel'
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          VERCEL_TEAM_ID: ${{ secrets.VERCEL_ORG_ID }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 40); do
+            RESPONSE=$(curl -sf -H "Authorization: Bearer $VERCEL_TOKEN" \
+              "https://api.vercel.com/v6/deployments?projectId=${VERCEL_PROJECT_ID}&teamId=${VERCEL_TEAM_ID}&meta-githubCommitSha=${COMMIT_SHA}&limit=1")
+            STATE=$(echo "$RESPONSE" | jq -r '.deployments[0].state // "NONE"')
+            URL=$(echo "$RESPONSE" | jq -r '.deployments[0].url // ""')
+            echo "Attempt $i/40: state=$STATE"
+            if [ "$STATE" = "READY" ]; then
+              echo "url=https://$URL" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$STATE" = "ERROR" ] || [ "$STATE" = "CANCELED" ]; then
+              echo "Vercel deployment ended in state $STATE" >&2
+              exit 1
+            fi
+            sleep 15
+          done
+          echo "Timed out waiting for the Vercel preview" >&2
+          exit 1
+
+      # Workers Builds reports no preview URL through GitHub, but its check run links to the
+      # build at .../services/view/<worker>/production/previews/<preview>/builds/<id>, and
+      # the preview is served at <preview>-<worker>.<subdomain>.workers.dev.
+      - name: Wait for the Cloudflare Workers preview
+        id: cloudflare
+        if: inputs.preview-provider == 'cloudflare-workers'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+          SUBDOMAIN: ${{ inputs.cloudflare-workers-subdomain }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SUBDOMAIN" ]; then
+            echo "cloudflare-workers-subdomain is required for the cloudflare-workers provider" >&2
+            exit 1
+          fi
+          for i in $(seq 1 40); do
+            RUN=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${COMMIT_SHA}/check-runs" \
+              --jq '[.check_runs[] | select(.app.slug == "cloudflare-workers-and-pages")][0] // {}')
+            STATUS=$(echo "$RUN" | jq -r '.status // "NONE"')
+            CONCLUSION=$(echo "$RUN" | jq -r '.conclusion // ""')
+            echo "Attempt $i/40: status=$STATUS conclusion=$CONCLUSION"
+            if [ "$STATUS" = "completed" ]; then
+              if [ "$CONCLUSION" != "success" ]; then
+                echo "Workers Builds ended with $CONCLUSION" >&2
+                exit 1
+              fi
+              DETAILS=$(echo "$RUN" | jq -r '.details_url')
+              WORKER=$(echo "$DETAILS" | sed -nE 's#.*/services/view/([^/]+)/.*#\1#p')
+              PREVIEW=$(echo "$DETAILS" | sed -nE 's#.*/previews/([^/]+)/.*#\1#p')
+              if [ -z "$WORKER" ] || [ -z "$PREVIEW" ]; then
+                echo "Could not read the preview from $DETAILS" >&2
+                exit 1
+              fi
+              echo "url=https://${PREVIEW}-${WORKER}.${SUBDOMAIN}.workers.dev" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "Timed out waiting for the Cloudflare Workers preview" >&2
+          exit 1
+
+  smoke:
+    needs: wait-for-preview
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Modular-Everything/maintenance
+          ref: main
+
+      # Inside the maintenance checkout, so the extra specs resolve @playwright/test from its
+      # node_modules and the site itself is never installed.
+      - uses: actions/checkout@v4
+        if: inputs.extra-specs != ''
+        with:
+          path: site
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - run: npx playwright install --with-deps chromium
+
+      - name: Run the smoke suite
+        env:
+          PREVIEW_URL: ${{ needs.wait-for-preview.outputs.preview-url }}
+          SMOKE_SITEMAP: ${{ inputs.sitemap }}
+          SMOKE_ROUTES: ${{ inputs.routes }}
+          SMOKE_EXTRA_SPECS: ${{ inputs.extra-specs && format('site/{0}', inputs.extra-specs) || '' }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+        run: |
+          if [ -n "$SMOKE_EXTRA_SPECS" ]; then
+            npx playwright test --project=smoke --project=extras
+          else
+            npx playwright test --project=smoke
+          fi
+
+      - name: Post the results on the PR
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: node src/post-comment.mjs
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-test-results
+          path: test-results/
+          retention-days: 14

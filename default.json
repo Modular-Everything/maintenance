@@ -5,6 +5,7 @@
   "semanticCommits": "enabled",
   "semanticCommitType": "chore",
   "semanticCommitScope": "deps",
+  "constraints": { "npm": "^11" },
   "packageRules": [
     {
       "matchUpdateTypes": ["minor", "patch"],
